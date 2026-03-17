@@ -9,6 +9,7 @@ config SONATA
     select RISCV_ACLINT
     select SIFIVE_PLIC
     select UNIMP
+    select VIRTIO_MMIO
 
 # RISC-V machines in alphabetical order
 

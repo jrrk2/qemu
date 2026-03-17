@@ -23,9 +23,9 @@
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "chardev/char-fe.h"
-#include "qapi/visitor.h"
 #include "hw/irq.h"
 #include "sysemu/sysemu.h"
+#include "hw/virtio/virtio-mmio.h"
 #include "target/riscv/cpu.h"
 #include "target/riscv/cpu-qom.h"
 
@@ -267,37 +267,6 @@ static const MemoryRegionOps litex_switches_ops = {
 };
 
 /* =========================================================================
- * LiteX MMC stub — returns "no card" so the kernel driver does not crash
- *
- * The real hardware has a card-detect bit at PHY offset 0x00.
- * The kernel driver does:  !litex_read8(sdphy + 0x00)
- * so returning 1 means "no card present", which prevents the driver
- * from trying to initialise a non-existent SD controller.
- * ====================================================================== */
-
-static uint64_t litex_mmc_stub_read(void *opaque, hwaddr addr, unsigned size)
-{
-    if (addr == 0x00) {
-        return 1;  /* card_detect = 1 → !1 = 0 → no card */
-    }
-    return 0;
-}
-
-static void litex_mmc_stub_write(void *opaque, hwaddr addr,
-                                 uint64_t val, unsigned size)
-{
-    /* ignore writes */
-}
-
-static const MemoryRegionOps litex_mmc_stub_ops = {
-    .read  = litex_mmc_stub_read,
-    .write = litex_mmc_stub_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl  = { .min_access_size = 1, .max_access_size = 4 },
-    .valid = { .min_access_size = 1, .max_access_size = 4 },
-};
-
-/* =========================================================================
  * SoC
  * ====================================================================== */
 
@@ -318,11 +287,9 @@ static void sonata_soc_realize(DeviceState *dev_soc, Error **errp)
     /* ── CPU: generic rv32 with sv32 MMU, reset at stub in RAM ────── */
     object_property_set_str(OBJECT(&s->cpus), "cpu-type", ms->cpu_type,
                             &error_abort);
-    object_property_set_int(OBJECT(&s->cpus), "num-harts", ms->smp.cpus,
-                            &error_abort);
+    object_property_set_int(OBJECT(&s->cpus), "num-harts", 1, &error_abort);
     object_property_set_int(OBJECT(&s->cpus), "resetvec",
-                            s->resetvec ? s->resetvec : SONATA_STUB_ADDR,
-                            &error_abort);
+                            SONATA_STUB_ADDR, &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(&s->cpus), &error_fatal);
 
     /* ── Flash (32 MB at 0x02000000) ───────────────────────────────
@@ -348,38 +315,30 @@ static void sonata_soc_realize(DeviceState *dev_soc, Error **errp)
                                 &s->sram);
 
     /* ── PLIC (SiFive-compatible, 32 sources, M+S mode contexts) ── */
-    {
-        /* Build hart config: "MS,MS,..." — one M+S pair per hart */
-        GString *plic_cfg = g_string_new("MS");
-        for (int i = 1; i < ms->smp.cpus; i++) {
-            g_string_append(plic_cfg, ",MS");
-        }
-        s->plic = sifive_plic_create(
-            sonata_memmap[SONATA_DEV_PLIC][0],
-            plic_cfg->str,
-            ms->smp.cpus,              /* num_harts                          */
-            0,                         /* hartid_base                        */
-            SONATA_PLIC_NUM_SOURCES,
-            SONATA_PLIC_NUM_PRIORITIES,
-            SONATA_PLIC_PRIORITY_BASE,
-            SONATA_PLIC_PENDING_BASE,
-            SONATA_PLIC_ENABLE_BASE,
-            SONATA_PLIC_ENABLE_STRIDE,
-            SONATA_PLIC_CONTEXT_BASE,
-            SONATA_PLIC_CONTEXT_STRIDE,
-            sonata_memmap[SONATA_DEV_PLIC][1]);
-        g_string_free(plic_cfg, true);
-    }
+    s->plic = sifive_plic_create(
+        sonata_memmap[SONATA_DEV_PLIC][0],
+        (char *)"MS",              /* one hart, M-mode + S-mode contexts */
+        1,                         /* num_harts                          */
+        0,                         /* hartid_base                        */
+        SONATA_PLIC_NUM_SOURCES,
+        SONATA_PLIC_NUM_PRIORITIES,
+        SONATA_PLIC_PRIORITY_BASE,
+        SONATA_PLIC_PENDING_BASE,
+        SONATA_PLIC_ENABLE_BASE,
+        SONATA_PLIC_ENABLE_STRIDE,
+        SONATA_PLIC_CONTEXT_BASE,
+        SONATA_PLIC_CONTEXT_STRIDE,
+        sonata_memmap[SONATA_DEV_PLIC][1]);
 
     /* ── CLINT / ACLINT (at 0xf0010000) ──────────────────────────── */
     riscv_aclint_swi_create(
         sonata_memmap[SONATA_DEV_CLINT][0],
-        0, ms->smp.cpus, false);
+        0, 1, false);
 
     riscv_aclint_mtimer_create(
         sonata_memmap[SONATA_DEV_CLINT][0] + RISCV_ACLINT_SWI_SIZE,
         RISCV_ACLINT_DEFAULT_MTIMER_SIZE,
-        0, ms->smp.cpus,
+        0, 1,
         RISCV_ACLINT_DEFAULT_MTIMECMP,
         RISCV_ACLINT_DEFAULT_MTIME,
         SONATA_SYSCLK_FREQ,
@@ -406,7 +365,7 @@ static void sonata_soc_realize(DeviceState *dev_soc, Error **errp)
                                 sonata_memmap[SONATA_DEV_SOC_CTRL][0],
                                 &s->soc_ctrl_iomem);
 
-    /* ── Switches CSR (at 0xf0004000) ────────────────────────────── */
+    /* ── Switches CSR (at 0xf0004800) ────────────────────────────── */
     memory_region_init_io(&s->switches_iomem, OBJECT(dev_soc),
                           &litex_switches_ops, s,
                           "litex-switches",
@@ -415,16 +374,19 @@ static void sonata_soc_realize(DeviceState *dev_soc, Error **errp)
                                 sonata_memmap[SONATA_DEV_SWITCHES][0],
                                 &s->switches_iomem);
 
-    /* ── MMC stub (returns "no card" to prevent driver crash) ───── */
-    memory_region_init_io(&s->mmc_iomem, OBJECT(dev_soc),
-                          &litex_mmc_stub_ops, NULL,
-                          "litex-mmc-stub", 0x200);
-    memory_region_add_subregion(sys_mem, 0xf0003000, &s->mmc_iomem);
+    create_unimplemented_device("sonata.mmc",     0xf0003000, 0x200);
+    create_unimplemented_device("sonata.leds",    0xf0002800, 0x100);
+    create_unimplemented_device("sonata.spi-eth", 0x80302000, 0x2000);
 
-    create_unimplemented_device("sonata.spiflash", 0xf0003800, 0x020);
-    create_unimplemented_device("sonata.leds",     0xf0002800, 0x100);
-    create_unimplemented_device("sonata.switches",  0xf0004000, 0x100);
-    create_unimplemented_device("sonata.spi_eth",   0x80302000, 0x2000);
+    /* ── virtio-mmio transports (for swap, block devices, etc.) ──── */
+    for (int i = 0; i < SONATA_VIRTIO_COUNT; i++) {
+        hwaddr addr = sonata_memmap[SONATA_DEV_VIRTIO][0]
+                      + i * sonata_memmap[SONATA_DEV_VIRTIO][1];
+        int irq = SONATA_VIRTIO_IRQ_BASE + i;
+
+        sysbus_create_simple("virtio-mmio", addr,
+                             qdev_get_gpio_in(s->plic, irq));
+    }
 }
 
 static void sonata_soc_class_init(ObjectClass *oc, void *data)
@@ -451,20 +413,8 @@ static void sonata_machine_init(MachineState *machine)
     SonataState  *s       = SONATA_MACHINE(machine);
     MemoryRegion *sys_mem = get_system_memory();
 
-    /* Parse machine parameters from -append if provided.
-     * e.g. -kernel dummy -append "selsw=6" */
-    s->soc.switches_in = 0x7;
-    if (machine->kernel_cmdline && machine->kernel_cmdline[0]) {
-        const char *p;
-        p = strstr(machine->kernel_cmdline, "selsw=");
-        if (p) {
-            s->soc.switches_in = (uint32_t)strtoul(p + 6, NULL, 0) & 0x7;
-        }
-    }
-
     /* Realise the SoC (creates CPU, flash, UART, CLINT, PLIC) */
     object_initialize_child(OBJECT(machine), "soc", &s->soc, TYPE_SONATA_SOC);
-    s->soc.resetvec = s->resetvec;
     qdev_realize(DEVICE(&s->soc), NULL, &error_fatal);
 
     /* HyperRAM (8 MB at 0x40000000) — the kernel's writable data region.
@@ -472,23 +422,29 @@ static void sonata_machine_init(MachineState *machine)
     memory_region_add_subregion(sys_mem,
                                 sonata_memmap[SONATA_DEV_HYPERRAM][0],
                                 machine->ram);
-}
 
-static bool sonata_get_resetvec(Object *obj, Visitor *v, const char *name,
-                                void *opaque, Error **errp)
-{
-    SonataState *s = SONATA_MACHINE(obj);
-    uint32_t value = s->resetvec;
-    visit_type_uint32(v, name, &value, errp);
-    return true;
-}
+    /*
+     * All file loading is done externally via -device loader on the
+     * command line.  The run script places:
+     *   stub.bin     → 0x407FF000  (RAM, temporary)
+     *   rv32.dtb     → 0x40770000  (RAM)
+     *   xipImage     → 0x02000000  (flash)
+     *   rootfs.romfs → 0x02300000  (flash)
+     *
+     * The CPU resetvec is set to SONATA_STUB_ADDR (0x407FF000) so
+     * execution begins at the M-mode stub, which sets up trap handling
+     * in SRAM, then mrets to the kernel in S-mode.
+     */
 
-static bool sonata_set_resetvec(Object *obj, Visitor *v, const char *name,
-                                void *opaque, Error **errp)
-{
-    SonataState *s = SONATA_MACHINE(obj);
-    visit_type_uint32(v, name, &s->resetvec, errp);
-    return true;
+    /* Set switches value — default 0x7 (all high = all off, active-low) */
+    s->soc.switches_in = 0x7;
+    if (machine->kernel_cmdline && machine->kernel_cmdline[0]) {
+        /* Abuse kernel_cmdline to pass selsw value, e.g. -append "selsw=6" */
+        const char *p = strstr(machine->kernel_cmdline, "selsw=");
+        if (p) {
+            s->soc.switches_in = (uint32_t)strtoul(p + 6, NULL, 0) & 0x7;
+        }
+    }
 }
 
 static void sonata_machine_class_init(ObjectClass *oc, void *data)
@@ -497,17 +453,10 @@ static void sonata_machine_class_init(ObjectClass *oc, void *data)
 
     mc->desc             = "lowRISC Sonata FPGA — LiteX VexRiscv XIP Linux";
     mc->init             = sonata_machine_init;
-    mc->max_cpus         = 8;
+    mc->max_cpus         = 1;
     mc->default_cpu_type = TYPE_RISCV_CPU_BASE32;
     mc->default_ram_id   = "sonata.hyperram";
     mc->default_ram_size = sonata_memmap[SONATA_DEV_HYPERRAM][1]; /* 8 MB */
-
-    object_class_property_add(oc, "resetvec", "uint32",
-                              (ObjectPropertyAccessor *)sonata_get_resetvec,
-                              (ObjectPropertyAccessor *)sonata_set_resetvec,
-                              NULL, NULL);
-    object_class_property_set_description(oc, "resetvec",
-        "CPU reset vector address (default: 0x02540000)");
 }
 
 static const TypeInfo sonata_machine_type = {

@@ -61,8 +61,12 @@ typedef enum {
     SONATA_DEV_PLIC,        /* SiFive PLIC:     0xf0c00000,  4 MB  */
     SONATA_DEV_SOC_CTRL,    /* LiteX SoC ctrl:  0xf0000000, 256 B  */
     SONATA_DEV_SRAM,        /* SRAM:            0x10000000,  6 KB  */
-    SONATA_DEV_SWITCHES,    /* Switches CSR:    0xf0004000, 256 B  */
+    SONATA_DEV_SWITCHES,    /* Switches CSR:    0xf0004800, 256 B  */
+    SONATA_DEV_VIRTIO,      /* virtio-mmio:     0xf0100000, 4x 4KB */
 } SonataDevices;
+
+#define SONATA_VIRTIO_COUNT       4   /* number of virtio-mmio transports */
+#define SONATA_VIRTIO_IRQ_BASE    8   /* PLIC IRQs 8..11 */
 
 static const hwaddr sonata_memmap[][2] = {
     /*                              base          size   */
@@ -74,6 +78,7 @@ static const hwaddr sonata_memmap[][2] = {
     [SONATA_DEV_SOC_CTRL] = { 0xf0000000,      0x100 }, /* 256  B */
     [SONATA_DEV_SRAM]     = { 0x10000000,     0x1800 }, /*   6 KB */
     [SONATA_DEV_SWITCHES] = { 0xf0004000,      0x100 }, /* 256  B */
+    [SONATA_DEV_VIRTIO]   = { 0xf0100000,     0x1000 }, /*   4 KB each */
 };
 
 /* PLIC parameters (match sonata.dts) */
@@ -92,8 +97,8 @@ static const hwaddr sonata_memmap[][2] = {
 /* System / timebase clock frequency (50 MHz, matches DTS) */
 #define SONATA_SYSCLK_FREQ   50000000UL
 
-/* Default CPU reset address — OpenSBI in flash; overridable via -append "entry=0xNNNN" */
-#define SONATA_STUB_ADDR     0x02600000UL
+/* M-mode stub load address in HyperRAM (temporary, kernel reclaims) */
+#define SONATA_STUB_ADDR     0x407FF000UL
 
 /* ── Machine and SoC type names ────────────────────────────────────────── */
 
@@ -115,10 +120,6 @@ typedef struct SonataSoCState {
 
     MemoryRegion        switches_iomem;
     uint32_t            switches_in;    /* raw pin value (active-low) */
-
-    MemoryRegion        mmc_iomem;
-
-    uint32_t            resetvec;       /* CPU reset vector (configurable) */
 } SonataSoCState;
 
 DECLARE_INSTANCE_CHECKER(SonataSoCState, SONATA_SOC, TYPE_SONATA_SOC)
@@ -126,7 +127,6 @@ DECLARE_INSTANCE_CHECKER(SonataSoCState, SONATA_SOC, TYPE_SONATA_SOC)
 typedef struct SonataState {
     MachineState parent_obj;
     SonataSoCState soc;
-    uint32_t resetvec;  /* CPU reset vector, 0 = use default */
 } SonataState;
 
 DECLARE_INSTANCE_CHECKER(SonataState, SONATA_MACHINE, TYPE_SONATA_MACHINE)
